@@ -4,15 +4,15 @@
 
 Indigo also runs two adjacent products in the same contract suite: a **Stability Pool**, where iAsset holders deposit synthetics to absorb under-collateralised CDPs in exchange for a share of liquidated collateral, and **INDY staking**, where holders of the governance token stake to vote on protocol parameters and earn protocol revenue. End users typically interact through the Indigo web app to open positions, borrow against ADA collateral, and earn yield on idle iAssets.
 
-This tx3 covers the full user-facing surface: CDP open / adjust / close, Stability Pool create / adjust / close (request side), and INDY staking. Batcher-side processing of SP requests is out of scope.
+This tx3 covers the user-facing surface: CDP adjust (deposit / repay), borrow, withdraw, and close, Stability Pool create / adjust / close (request side), and INDY staking. Opening a brand-new CDP (`create_cdp`) is not implementable in V3 (see *Important considerations*), and the Stability Pool request transactions are currently blocked by a tx3 integer limit. Batcher-side processing of SP requests is out of scope.
 
 ## Overview
 
-Indigo is a script-heavy protocol — every transaction consumes one or more reference inputs (oracles, iAsset config, CDP manager, collector) and at least one validator UTxO. Architecturally:
+Indigo is a script-heavy protocol — every transaction reads one or more reference inputs (price / interest oracles, iAsset config and state) and spends at least one validator UTxO. Architecturally:
 
 - **CDPs** are individual script UTxOs holding ADA collateral, with the synthetic debt encoded in the datum. Minting an iAsset requires the on-chain interest accumulator and oracle price, both supplied as caller parameters.
 - **Stability Pool** uses a two-step pattern: the user submits a *request* UTxO to the pool, and a batcher later processes the request against the pool state. This tx3 implements the request side only.
-- **INDY staking** is a simple lock-with-NFT pattern; current on-chain validators use V1/V2 with empty datums.
+- **INDY staking** uses structured datums on a manager + position pair; adjusting or unstaking co-spends the staking manager (and unstake burns the position NFT).
 
 This implementation was built from on-chain analysis and verified against real mainnet transactions; the deployed contracts differ in several ways from the public GitHub source.
 
@@ -20,72 +20,112 @@ This implementation was built from on-chain analysis and verified against real m
 
 | Transaction | Description |
 |---|---|
-| `open_cdp` | Deposit ADA collateral and mint iAssets in a new CDP |
-| `close_cdp` | Burn iAssets and reclaim collateral, closing the CDP |
-| `deposit_collateral` | Add more ADA collateral to an existing CDP |
-| `withdraw_collateral` | Remove excess collateral from a CDP |
-| `mint_more` | Mint additional iAssets against existing collateral |
-| `repay` | Burn iAssets to reduce CDP debt |
-| `deposit_sp` | Request a deposit into a Stability Pool |
-| `withdraw_sp` | Request a withdrawal from a Stability Pool |
-| `stake_indy` | Stake INDY governance tokens |
-| `unstake_indy` | Unstake INDY governance tokens |
+| `adjust_cdp_mint` | Mint additional iAssets and/or add ADA collateral to a CDP, settling accrued interest |
+| `adjust_cdp_burn` | Burn iAssets to repay CDP debt, optionally withdrawing freed collateral |
+| `close_cdp` | Burn all iAsset debt and the CDP NFT, reclaiming collateral |
+| `withdraw_cdp` | Remove ADA collateral from a CDP (runs the Pyth price check) |
+| `borrow_cdp` | Mint more iAsset debt against a CDP (Pyth price check + treasury fee) |
+| `create_sp_account` | *[BLOCKED — tx3 u64 integer ceiling]* Request opening a Stability Pool account |
+| `adjust_sp_account` | *[BLOCKED — tx3 u64 integer ceiling]* Request a Stability Pool deposit / withdrawal |
+| `close_sp_account` | *[BLOCKED — tx3 u64 integer ceiling]* Request closing a Stability Pool account |
+| `create_staking` | Stake INDY governance tokens, minting a position NFT |
+| `adjust_staking` | Add or remove INDY from an existing staking position |
+| `unstake` | Close a staking position, withdrawing INDY plus accrued rewards |
+
+> Opening a new CDP (`create_cdp`) is **not implemented** in V3: its 11-field creator redeemer
+> couples to the transaction's input ordering, which tx3 cannot guarantee (see *Important considerations*).
 
 ## Important considerations
 
 - **On-chain version mismatch.** The deployed contracts differ from the public GitHub source in several ways (extra datum fields, different redeemer structures). This tx3 was built from on-chain analysis and verified against real transactions.
-- **CDP validator version.** On-chain CDPs use VX (`AdjustCDP` with 3 fields). Staking validators still use V1/V2 with empty datums.
+- **CDP validator version.** On-chain CDPs use V3: `AdjustCDP` has 4 fields (the 4th is a price-oracle pointer), and the CDP datum gained a collateral `AssetClass` (5 inner fields). Staking validators use V3 structured datums. Re-pointed from the dead VX deployment (see `investigation/v3-findings.md`).
+- **Plutus language.** All V3 validators (CDP spend, interest collection, treasury, stability pool, staking, Pyth state-withdraw) are **PlutusV3**; the minting policies (iAsset, CDP NFT, staking) remain **PlutusV2** and INDY is a native timelock script (verified on-chain).
 - **Double-wrapped datums.** CDP datums are double-wrapped (`Constr(0, [Constr(0, [fields...])])`), which the type definitions reflect.
 - **Network profile required.** Policy IDs, reference script UTxOs, and script addresses must be configured per network in the trix profile.
-- **Reference scripts.** Seven different reference-script UTxOs are required: CDP spend, CDP creator, collector, iAsset mint, CDP NFT mint, stability pool, staking.
+- **Reference scripts.** Eleven reference-script UTxOs are configured in the env: CDP spend, CDP creator, collector, iAsset mint, CDP NFT mint, stability pool, staking, staking-position mint, interest collection (V3), Pyth state-withdraw (V3), and treasury (V3). The price-checked CDP ops (`withdraw_cdp` / `borrow_cdp`) additionally take a per-call, per-iAsset Pyth feed validator ref.
 - **Stability Pool request/process pattern.** SP operations are two-step — user submits a request UTxO; a batcher processes it. This tx3 implements only the request side.
 - **Caller-provided oracle values.** Although `datum_is` lets tx3 read fields from reference inputs, `timestamp_ms` and the interest accumulator are independent of the oracle datum and must be supplied by the caller.
 
 ## Caller preparation
 
-Many values must be queried from on-chain UTxO datums before invoking a transaction. tx3 cannot read variant-type datum fields from spent inputs, so the Stability Pool transactions require the full snapshot tuple as explicit parameters.
+Several parameters must be queried from on-chain UTxOs/datums or computed off-chain before invoking a transaction. The authoritative per-parameter reference is the `///` doc on each parameter in `main.tx3` (surfaced in the TII); the notable caller-supplied values are summarised below (obvious identity inputs like `owner_pkh` / `iasset_name` are omitted).
 
-### All CDP transactions
+### Common to the CDP write ops
 
 | Parameter | Source |
 |---|---|
-| `timestamp_ms: Int` | Current POSIX timestamp in milliseconds. Independent of the oracle's `od_expiration`. |
-| `interest_accumulator: Int` / `accumulator: Int` | Current interest accumulator value. Independent of `od_nonce`; computed off-chain. |
-| `oracle_utxo`, `iasset_config_utxo`, `cdp_manager_utxo` | Reference-input UTxOs queried on-chain. |
+| `cdp_utxo: UtxoRef` | The CDP being spent (queried on-chain). |
+| `collector_utxo: UtxoRef` | Current Interest Collection UTxO, co-spent to settle accrued interest (queried). |
+| `timestamp_ms: Int` | Current POSIX time in milliseconds (validator time check). |
+| `accumulator: Int` | Current interest accumulator, computed off-chain from the interest oracle (not the price oracle). |
+| `interest_fee: Int` | Accrued interest (iAsset) minted to the Interest Collector; computed off-chain. |
+| `new_minted_total`, `new_collateral: Int` | Resulting CDP datum values after the operation (computed off-chain). |
+| `iasset_config_utxo`, `collateral_asset_utxo`, `interest_oracle_utxo: UtxoRef` | Read-only reference inputs carrying the iAsset config / collateral-asset / interest-oracle datums (queried). |
 
 ### `adjust_cdp_mint` / `adjust_cdp_burn`
 
 | Parameter | Source |
 |---|---|
-| `new_minted_total: Int` | New total minted amount after the operation (current ± additional). Computed off-chain. |
-| `new_collateral: Int` | New collateral amount in the CDP. For mint: unchanged. For burn: current − withdrawn. |
+| `minted_change`, `collateral_change: Int` | Signed deltas applied to the CDP (mint/add vs burn/withdraw). |
+| `mint_to_user` / `burn_amount: Int` | iAsset minted to the user (mint) / burned from the user (burn). |
+| `oracle_utxo`, `iasset_state_utxo: UtxoRef` | Price-oracle and iAsset-state reference inputs. |
+| `price_oracle_idx: OracleIdx` | Pointer to the price oracle's slot in the tx reference inputs — `OracleVoid` when no price check (add collateral / repay), `OracleRefInputIdx{idx}` otherwise. |
 
 ### `close_cdp`
 
 | Parameter | Source |
 |---|---|
-| `pool_iasset: Int` | iAsset amount in the Stability Pool (from SP pool UTxO datum). |
-| `sp_snapshot_p`, `sp_snapshot_d`, `sp_snapshot_s`, `sp_snapshot_epoch`, `sp_snapshot_scale` | All 5 fields from the Stability Pool's `snapshot` datum. Would be eliminated by tx3 support for variant-type datum field access on spent inputs (~20 params total across SP txs). |
+| `burn_amount: Int` | Total iAsset debt to burn (closes the whole position). |
+| `collateral_asset_utxo`, `interest_oracle_utxo: UtxoRef` | Reference inputs for the collateral-asset and interest-oracle datums. |
 
-### Stability Pool transactions (`create_sp_account`, `adjust_sp_account`, `close_sp_account`)
+`close_cdp` is a plain close — it neither touches the Stability Pool nor runs a Pyth price check.
 
-| Parameter | Source |
-|---|---|
-| `sp_snapshot_*` (5 fields) | Pool snapshot values from the corresponding on-chain datum. |
-| `acc_snapshot_*` (5 fields) | Account snapshot values from the user's SP account datum. |
-| `output_addr: Address` | User's output address for receiving funds. |
+### Pyth price-checked ops — `withdraw_cdp`, `borrow_cdp`
 
-### Staking transactions (`create_staking`, `adjust_staking`, `unstake`)
+On top of the common CDP inputs:
 
 | Parameter | Source |
 |---|---|
-| `indy_policy_id`, `indy_asset_name` | INDY token identifiers. |
-| `staking_token_policy_id`, `staking_token_name` | Staking-position NFT identifiers. |
-| `manager_utxo`, `collector_utxo` | Protocol UTxOs queried on-chain. |
+| `pyth_message: Bytes` | Pyth price-update message consumed by the Pyth state-update withdrawal. |
+| `feed_price_a`, `feed_price_b: Int` | Price numerator / denominator asserted by the per-iAsset feed withdrawal (derived off-chain from the Pyth message). |
+| `feed_val_ref: UtxoRef` | Reference UTxO carrying the per-iAsset Pyth feed validator script. |
+
+`borrow_cdp` also drives the treasury fee path. Because tx3 cannot decompose a `UtxoRef` into a datum, the CDP and treasury inputs are additionally passed as `txhash` + `idx` to rebuild their continuity `OutRef`s:
+
+| Parameter | Source |
+|---|---|
+| `debt_adjustment: Int` | iAsset debt to mint (the borrow amount). |
+| `treasury_fee: Int` | iAsset debt-minting fee paid to the treasury. |
+| `treasury_utxo: UtxoRef` + `treasury_txhash: Bytes` / `treasury_idx: Int` | Treasury UTxO co-spent for the fee (txhash/idx rebuild its OutRef). |
+| `cdp_txhash: Bytes` / `cdp_idx: Int` | The CDP input's txhash/idx (rebuilds the CDP continuity OutRef). |
+
+### Stability Pool ops *(blocked — see considerations)* — `create_sp_account`, `adjust_sp_account`, `close_sp_account`
+
+| Parameter | Source |
+|---|---|
+| `snap_p`, `snap_d`, `snap_epoch`, `snap_scale: Int` | The 4-field pool snapshot from the on-chain SP pool datum. |
+| `deposits: List<Tuple<AssetClass, SPDecimal>>` | The account's deposit entries (adjust / close), from the SP account datum. |
+| `created_at: Int` | The account's creation timestamp (adjust / close). |
+| `account_lovelace` / `close_lovelace`, `deposit_amount` / `deposit_change: Int` | ADA held in / moved by the account, and the iAsset deposit delta. |
+| `out_pkh`, `out_stake: Bytes` | The user's output address as payment + stake key hashes (replaces a single `Address`). |
+| `account_utxo: UtxoRef` | The user's SP account UTxO (adjust / close). |
+
+### Staking ops — `create_staking`, `adjust_staking`, `unstake`
+
+| Parameter | Source |
+|---|---|
+| `manager_utxo: UtxoRef` | The singleton Staking Manager UTxO, co-spent to update the total stake (queried). |
+| `position_utxo: UtxoRef` | The user's staking position UTxO (adjust / unstake). |
+| `old_total_stake: Int` | Current Manager total stake, read from the Manager datum. |
+| `current_snapshot_ada` / `snapshot_ada: Int` | Reward-snapshot ADA from the Manager datum. |
+| `indy_amount` / `adjust_amount` / `unstake_amount: Int` | INDY staked / added-removed / withdrawn. |
+| `position_locked: List<Tuple<Int, LockedEntry>>` | Governance vote-locks on the position (adjust); empty unless active votes. |
+
+INDY and staking-position token identifiers come from the network profile, not caller params.
 
 ## References
 
-- **Smart contracts:** PlutusV2 — [IndigoProtocol/indigo-smart-contracts](https://github.com/IndigoProtocol/indigo-smart-contracts)
+- **Smart contracts:** the V3 validators (CDP spend, interest collection, treasury, stability pool, staking, Pyth state-withdraw) are **PlutusV3**; the minting policies (iAsset, CDP NFT, staking manager/position) remain **PlutusV2** and INDY is a native (timelock) script — verified on-chain. [IndigoProtocol/indigo-smart-contracts](https://github.com/IndigoProtocol/indigo-smart-contracts)
 - **VX upgrade:** [IndigoProtocol/indigo-upgrade-details-v2](https://github.com/IndigoProtocol/indigo-upgrade-details-v2)
 - **Homepage / app:** [indigoprotocol.io](https://indigoprotocol.io/)
-- **Research notes:** [`investigacion/`](./investigacion/) — on-chain analysis, datum decoding, and version-mismatch findings.
+- **Research notes:** [`investigation/`](./investigation/) — on-chain analysis, datum decoding, and version-mismatch findings.
