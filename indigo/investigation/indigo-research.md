@@ -1,10 +1,14 @@
 # Indigo Protocol - On-Chain Research
 
+> **VX-era document.** This covers the now-dead VX/v2 deployment. The protocol was migrated to **V3**
+> (see [`v3-findings.md`](./v3-findings.md)); the V3 validators are **PlutusV3** while the minting
+> policies remain PlutusV2. Statements below describing "PlutusV2" / "VX" reflect the old deployment.
+
 ## Overview
 
 Indigo Protocol is a decentralized synthetic assets (iAssets) protocol on Cardano.
 Users deposit ADA as collateral in CDPs (Collateralized Debt Positions) to mint synthetic assets
-(iUSD, iBTC, iETH, iSOL) that track real-world prices. All contracts are PlutusV2.
+(iUSD, iBTC, iETH, iSOL) that track real-world prices. All contracts are PlutusV2. *(VX only — the V3 validators are PlutusV3; see `v3-findings.md`.)*
 
 **GitHub Sources:**
 - V1: https://github.com/IndigoProtocol/indigo-smart-contracts (outdated — NOT what's on-chain)
@@ -442,7 +446,7 @@ AdjustCDP=0, CloseCDP=1, RedeemCDP=2, FreezeCDP=3, MergeCDPs=4, MergeAuxiliary=5
 
 ## Key Observations
 
-1. **All scripts are PlutusV2** — no V1 or V3 contracts
+1. **All scripts are PlutusV2** — no V1 or V3 contracts *(VX only; the V3 validators are PlutusV3 — see `v3-findings.md`)*
 2. **On-chain version is VX** (from indigo-upgrade-details-v2 repo), not the V1 in indigo-smart-contracts
 3. **Two reference script addresses** store all protocol scripts
 4. **CDP addresses use type-1 format** (addr1z) with script payment + user's stake key
