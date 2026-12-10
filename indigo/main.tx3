@@ -1804,10 +1804,10 @@ tx adjust_staking(
         },
     }
 
-    // User provides the added INDY + fees + minUTxO for change
+    // User provides the added INDY + fees + minUTxO for change, less what the reward covers
     input* payment {
         from: User,
-        min_amount: fees + indy_change + min_utxo(change),
+        min_amount: fees + indy_change + min_utxo(change) - reward,
     }
 
     // Updated Staking Manager — totalStake adjusted, reward paid out, snapshot unchanged.
@@ -1916,10 +1916,10 @@ tx withdraw_staking(
         },
     }
 
-    // User provides ADA for fees + minUTxO for change (the reward may be zero)
+    // User provides ADA for fees + minUTxO for change, less what the reward covers (it may be zero)
     input* payment {
         from: User,
-        min_amount: fees + min_utxo(change),
+        min_amount: fees + min_utxo(change) - reward,
     }
 
     // Updated Staking Manager — totalStake reduced, reward paid out, snapshot unchanged.
