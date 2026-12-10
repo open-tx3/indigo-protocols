@@ -1,10 +1,11 @@
 [protocol]
 name = "indigo"
 scope = "open-tx3"
-version = "3.0.0"
+version = "3.0.1"
 description = "Synthetic assets (iAssets) on Cardano via CDPs, Stability Pools, and INDY staking"
 main = "main.tx3"
 readme = "README.md"
+skill = "SKILL.md"
 logo = "logo.png"
 repository = "https://github.com/open-tx3/indigo-protocols"
 

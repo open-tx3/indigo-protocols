@@ -36,6 +36,10 @@ This implementation was built from on-chain analysis and verified against real m
 > Opening a new CDP (`create_cdp`) is **not implemented** in V3: its 11-field creator redeemer
 > couples to the transaction's input ordering, which tx3 cannot guarantee (see *Important considerations*).
 
+## Documented operation
+
+`create_staking` is the protocol's documented operation: it resolves on mainnet's public TRP against current chain state. [`invoke-args/create_staking.json`](invoke-args/create_staking.json) is its argument shape on mainnet. Bind `manager_utxo`, `old_total_stake` and `current_snapshot_ada` to the current Staking Manager UTxO and its datum, and `user` / `owner_pkh` to a wallet holding `indy_amount` INDY, when you run it.
+
 ## Important considerations
 
 - **On-chain version mismatch.** The deployed contracts differ from the public GitHub source in several ways (extra datum fields, different redeemer structures). This tx3 was built from on-chain analysis and verified against real transactions.
@@ -132,6 +136,30 @@ The feed validator is per iAsset/collateral pair, not per iAsset: the collateral
 | `position_locked: List<Tuple<Int, LockedEntry>>` | The position's vote-lock list (adjust / withdraw). It must be empty, passed as `{"list": []}`. Positions with vote-locks are unsupported. |
 
 INDY and staking-position token identifiers come from the network profile, not caller params.
+
+## Deployment
+
+The identifiers an assistant or integrator needs to find the state each transaction reads. The `mainnet` TII profile supplies the script addresses, policies and reference scripts themselves.
+
+| Network | Item | How to find it |
+|---|---|---|
+| mainnet | Staking Manager | The one UTxO at `addr1wygjn9htqy0jp6kv9r0dsmx7zaa98mfzye8qzvgenjvr5ls2dl3wc` (the `StakingScript` party) holding `24b458412c2a7f9acb9c53c7ec4325b36806912ed56d2f91bfcf4d26.STAKING_MANAGER_NFT`. |
+| mainnet | Staking positions | UTxOs at the same address holding `fd0d72fafee1d230a74c31ac503a192abd5b71888ae3f94128c1e634.STAKING_POSITION`; the datum's owner is the staker's payment key hash. |
+| mainnet | INDY | `533bb94a8850ee3ccbe483106489399112b74c905342cb1792a797a0.INDY` (`494e4459`). |
+| mainnet | CDPs | UTxOs whose payment credential is the CDP spend validator `78c79ef4…` (the `CdpScript` party's) holding `708f5e6d597fc038d09a738d7be32edd6ea779d6feb32a53668d9050.CDP`; each sits at the CDP script plus the owner's stake credential, which is the `CdpUserAddr` to pass. |
+| mainnet | iAssets | Policy `f66d78b4a3cb3d37afa0ec36461e51ecbde00f26c8f0a68f94b69880`; names in hex, e.g. `69555344` (iUSD). |
+| mainnet | Interest Collection UTxOs | UTxOs at `addr1w8hw5twjee0a32vp0s7s8fqsvafu6x7uvxryhlr2hz74z8s8drpez` (the `InterestCollectorScript` party), except the one holding the interest admin token. |
+| mainnet | iAsset configuration | The UTxO holding `97da12de04a6b527cc3b3469c5e5485cf258dfd1021f12e728f2e714.IASSET` whose datum names the iAsset. |
+| mainnet | Collateral-asset state | The UTxO holding `b7d412f51a05bacbb34693bcac61efa935a8717d4b07801a115936ff.COLLATERAL_ASSET` whose datum names the iAsset and ADA (an empty policy and name) as collateral. Its datum also names the pair's Pyth feed validator hash and the iAsset's interest oracle token. |
+| mainnet | Interest oracle | The UTxO holding the interest oracle token the collateral-asset state names, e.g. `eedb4a24cea6132d3dae1966217f86900e1d8c6a0d668408ecd7eb1b.iUSD_INTEREST`. |
+| mainnet | Treasury | UTxOs at the `TreasuryScript` party's address. |
+| mainnet | Pyth feed validators | `pythConfig.pythFeeds` in Indigo's published [V3 system parameters](https://config.indigoprotocol.io/mainnet/mainnet-system-params-v3.json) (also [`investigation/v3-system-params.json`](investigation/v3-system-params.json)): each pair's validator hash (`pythFeedValHash`, whose reward address is `FeedValidator`) and script reference (`feed_val_ref`). |
+
+The argument files under [`invoke-args/`](invoke-args/) show a set of these references as they were when recorded; they go stale as the UTxOs are spent.
+
+## Consumption skill
+
+The consumption skill for AI assistants, [`SKILL.md`](SKILL.md), ships in the published artifact as its skill layer.
 
 ## References
 
