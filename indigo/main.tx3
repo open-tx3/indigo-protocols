@@ -1804,10 +1804,10 @@ tx adjust_staking(
         },
     }
 
-    // User provides the added INDY + fees
+    // User provides the added INDY + fees + minUTxO for change
     input* payment {
         from: User,
-        min_amount: fees + indy_change,
+        min_amount: fees + indy_change + min_utxo(change),
     }
 
     // Updated Staking Manager — totalStake adjusted, reward paid out, snapshot unchanged.
@@ -1856,8 +1856,9 @@ tx adjust_staking(
 // ============================================================
 // Remove part of the INDY from an existing staking position. The same co-spend as
 // adjust_staking, with a negative StAdjustStakedAmount delta. The user's payment input
-// only covers fees: the withdrawn INDY leaves the position into the user's change, so a
-// wallet holding no loose INDY can withdraw. To remove everything, use `unstake`.
+// only covers fees and the change's minUTxO: the withdrawn INDY leaves the position into
+// the user's change, so a wallet holding no loose INDY can withdraw. To remove everything,
+// use `unstake`.
 /// Withdraw part of the INDY from an existing staking position, co-updating the staking
 /// manager's total stake and paying out the position's pending ADA reward. Positions with
 /// vote-locks are unsupported.
@@ -1915,10 +1916,10 @@ tx withdraw_staking(
         },
     }
 
-    // User provides ADA for fees only
+    // User provides ADA for fees + minUTxO for change (the reward may be zero)
     input* payment {
         from: User,
-        min_amount: fees,
+        min_amount: fees + min_utxo(change),
     }
 
     // Updated Staking Manager — totalStake reduced, reward paid out, snapshot unchanged.
