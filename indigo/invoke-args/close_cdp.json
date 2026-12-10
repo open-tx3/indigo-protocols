@@ -3,12 +3,12 @@
   "owner_pkh": "20d5a7318403f47d2e69563f9e441426433c71a7e50dacf3ffc2bed9",
   "iasset_name": "69555344",
   "cdp_utxo": "0d85bfc3135cd8d3db26b1437f27a81627a9efb6312bbc6b68711f3875323faa#0",
-  "collector_utxo": "b1b3c695b3d11d26852a1b7384659689dfe179592ed889b335ea682b7afd6fb5#0",
+  "collector_utxo": "4aa8552e48c3da4fa2c51f6bd5030861f2ecc778dbde0001e5733460f0c90381#0",
   "burn_amount": 4000000,
   "interest_fee": 100,
   "timestamp_ms": 1782398488000,
   "collateral_asset_utxo": "fb6cd010b29b585770cd493e2b65e1c6075ae9601a7a0d2b925a844ea93fe93c#2",
   "interest_oracle_utxo": "4c4df07610a68aafbc66c17248df207a39a186e486ffd06621c4db718e46bf04#0",
-  "cdpuseraddr": "addr1z8lsky9l7g8yk695j9yjukaxeqzg5uz8vwc2gh8zn9w6p04fm42n05s46eyd7mdsvhdlg2hq4sg8vgvped8w7mlq65gqu9z8ml",
-  "feedvalidator": "stake17yw5cru9mj7vyv83258nq46zqmzmn0wl73ahky67mvfdu6gg9h5q8"
+  "cdpuseraddr": "addr1z9uv08h5qmdsq9u92upnpqq2xf0f6e9xuk0f5aj28k3t709fm42n05s46eyd7mdsvhdlg2hq4sg8vgvped8w7mlq65gqteavlt",
+  "feedvalidator": "stake179xtjpa0nrq76hhf7fgkjxsweyyl9gnttqldyu0j4z99tjcfhtkty"
 }

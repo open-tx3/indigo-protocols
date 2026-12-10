@@ -28,7 +28,8 @@ party InterestCollectorScript;
 /// Pyth State withdraw validator whose reward account runs the Pyth price update.
 party PythStateWithdraw;
 
-/// Per-iAsset Pyth feed validator reward account asserting this iAsset's price.
+/// Pyth feed validator reward account for the CDP's iAsset/collateral pair; the
+/// collateral-asset state datum names its script hash (e.g. iUSD/ADA: 4cb907af…).
 party FeedValidator;
 
 /// Treasury validator that collects the debt-minting fee on borrow.
@@ -436,6 +437,12 @@ type StakingRedeemer {
 // price-checked operations are their own txs: borrow_cdp (mint debt) and withdraw_cdp
 // (remove collateral).
 //
+// Every CDP tx rewrites the datum with ADA as the collateral asset, so they serve
+// ADA-collateral CDPs only; a CDP backed by another collateral asset is rejected.
+//
+// Debt accounting (all CDP txs): the net iAsset mint equals minted_change + interest_fee,
+// and the new datum debt is old debt + minted_change + interest_fee.
+//
 // create_cdp is NOT implemented — tx3 cannot faithfully express it: it consumes the
 // Treasury, runs withdrawal-purpose ("reward") validators incl. a Pyth price proof, and
 // uses an 11-field CDP-Creator redeemer whose trailing values are 3 output indices + 3
@@ -446,11 +453,12 @@ type StakingRedeemer {
 // ============================================================
 // 1. ADJUST CDP — MINT
 // ============================================================
-// Borrow more iAsset against a CDP and/or add ADA collateral. Every adjust settles the
-// accrued interest: iAsset is minted to the Interest Collector and the CDP's debt grows
+// Add ADA collateral to a CDP (no price check). Every adjust settles the accrued
+// interest: iAsset is minted to the Interest Collector and the CDP's debt grows
 // accordingly. The CDP is co-spent with the Interest Collector (redeemer Collect).
-/// Adjust a CDP by minting additional iAssets and/or adding ADA collateral, settling
-/// accrued interest to the interest collector and updating the CDP datum.
+// Borrowing needs the Pyth price check and goes through borrow_cdp.
+/// Deposit ADA collateral into an ADA-collateral CDP, settling accrued interest to the
+/// interest collector and updating the CDP datum. To borrow, use borrow_cdp.
 tx adjust_cdp_mint(
     /// Owner payment public key hash (28 bytes).
     owner_pkh: Bytes,
@@ -460,29 +468,29 @@ tx adjust_cdp_mint(
     cdp_utxo: UtxoRef,
     /// Current Interest Collection UTxO to co-spend (accrued interest).
     collector_utxo: UtxoRef,
-    /// Signed iAsset debt delta requested by the adjust redeemer.
+    /// iAsset debt delta for the adjust redeemer; 0 for a deposit.
     minted_change: Int,
-    /// Signed collateral change in lovelace (negative withdraws to the user).
+    /// Collateral added, in lovelace (positive).
     collateral_change: Int,
-    /// iAsset amount newly minted to the user (the borrow).
+    /// iAsset minted to the user; 0 for a deposit (equals minted_change).
     mint_to_user: Int,
     /// Accrued interest (iAsset) minted to the interest collector.
     interest_fee: Int,
-    /// New total minted iAsset amount to record on the CDP datum.
+    /// New datum debt: old debt + minted_change + interest_fee.
     new_minted_total: Int,
-    /// New collateral (lovelace) to record on the CDP datum.
+    /// New collateral (lovelace) to record on the CDP datum: old + collateral_change.
     new_collateral: Int,
     /// POSIX time (ms) used by the validator's time check.
     timestamp_ms: Int,
     /// Current interest accumulator value to snapshot on the CDP.
     accumulator: Int,
-    /// Oracle reference UTxO providing the iAsset price feed.
-    oracle_utxo: UtxoRef,
+    /// Reference UTxO with this iAsset's interest oracle datum.
+    interest_oracle_utxo: UtxoRef,
     /// Reference UTxO with the iAsset configuration datum.
     iasset_config_utxo: UtxoRef,
-    /// Reference UTxO with the iAsset state datum (collateral asset + oracle ref).
+    /// Reference UTxO with the iAsset's collateral-asset state datum.
     iasset_state_utxo: UtxoRef,
-    /// Price-oracle pointer for the adjust redeemer (OracleVoid for deposit/repay).
+    /// Price-oracle pointer for the adjust redeemer; OracleVoid (no price check).
     price_oracle_idx: OracleIdx,
 ) {
     locals {
@@ -513,9 +521,9 @@ tx adjust_cdp_mint(
         ref: iasset_mint_ref,
     }
 
-    // Read-only data reference inputs: oracle price, iAsset config, iAsset state.
-    reference oracle_data {
-        ref: oracle_utxo,
+    // Read-only data reference inputs: interest oracle, iAsset config, collateral state.
+    reference interest_oracle_data {
+        ref: interest_oracle_utxo,
     }
 
     reference iasset_config {
@@ -584,7 +592,7 @@ tx adjust_cdp_mint(
         datum: UnitDatum {},
     }
 
-    // User gets the newly borrowed iAsset + change
+    // User change (plus mint_to_user, 0 for a deposit)
     output change {
         to: User,
         amount: payment + cdp - Ada(new_collateral) - cdp_nft - fees + user_iasset,
@@ -603,11 +611,12 @@ tx adjust_cdp_mint(
 // ============================================================
 // 2. ADJUST CDP — BURN
 // ============================================================
-// Repay iAsset debt (and optionally withdraw freed ADA collateral). The user provides
-// the full repay amount; part is burned (debt reduction) and part settles the accrued
-// interest to the Interest Collector.
-/// Adjust a CDP by burning iAssets to repay debt, optionally withdrawing freed collateral,
-/// and settling accrued interest to the interest collector.
+// Repay iAsset debt (no price check). The user provides the full repay amount
+// (-minted_change); part is burned and part settles the accrued interest to the
+// Interest Collector. Withdrawing collateral needs the Pyth price check and goes
+// through withdraw_cdp.
+/// Repay debt on an ADA-collateral CDP by burning iAssets, settling accrued interest to
+/// the interest collector. To withdraw collateral, use withdraw_cdp.
 tx adjust_cdp_burn(
     /// Owner payment public key hash (28 bytes).
     owner_pkh: Bytes,
@@ -617,29 +626,29 @@ tx adjust_cdp_burn(
     cdp_utxo: UtxoRef,
     /// Current Interest Collection UTxO to co-spend (accrued interest).
     collector_utxo: UtxoRef,
-    /// Signed iAsset debt delta requested by the adjust redeemer (negative repays).
+    /// iAsset debt delta for the adjust redeemer: minus the iAsset the user repays.
     minted_change: Int,
-    /// Signed collateral change in lovelace (negative withdraws to the user).
+    /// Collateral change in lovelace; 0 for a repay.
     collateral_change: Int,
-    /// iAsset amount to burn (debt reduction).
+    /// iAsset burned: -minted_change - interest_fee (the rest of the repay pays the interest).
     burn_amount: Int,
-    /// Accrued interest (iAsset) minted to the interest collector.
+    /// Accrued interest (iAsset) paid to the interest collector.
     interest_fee: Int,
-    /// New total minted iAsset amount to record on the CDP datum.
+    /// New datum debt: old debt + minted_change + interest_fee.
     new_minted_total: Int,
-    /// New collateral (lovelace) to record on the CDP datum.
+    /// New collateral (lovelace) to record on the CDP datum (unchanged for a repay).
     new_collateral: Int,
     /// POSIX time (ms) used by the validator's time check.
     timestamp_ms: Int,
     /// Current interest accumulator value to snapshot on the CDP.
     accumulator: Int,
-    /// Oracle reference UTxO providing the iAsset price feed.
-    oracle_utxo: UtxoRef,
+    /// Reference UTxO with this iAsset's interest oracle datum.
+    interest_oracle_utxo: UtxoRef,
     /// Reference UTxO with the iAsset configuration datum.
     iasset_config_utxo: UtxoRef,
-    /// Reference UTxO with the iAsset state datum (collateral asset + oracle ref).
+    /// Reference UTxO with the iAsset's collateral-asset state datum.
     iasset_state_utxo: UtxoRef,
-    /// Price-oracle pointer for the adjust redeemer (OracleVoid for deposit/repay).
+    /// Price-oracle pointer for the adjust redeemer; OracleVoid (no price check).
     price_oracle_idx: OracleIdx,
 ) {
     locals {
@@ -670,8 +679,8 @@ tx adjust_cdp_burn(
         ref: iasset_mint_ref,
     }
 
-    reference oracle_data {
-        ref: oracle_utxo,
+    reference interest_oracle_data {
+        ref: interest_oracle_utxo,
     }
 
     reference iasset_config {
@@ -701,7 +710,7 @@ tx adjust_cdp_burn(
         redeemer: CollectorRedeemer::Collect {},
     }
 
-    // User provides the repay iAsset (burn + interest fee) + fees
+    // User provides the repay iAsset (burn + interest fee = -minted_change) + fees
     input* payment {
         from: User,
         min_amount: fees + repay_total,
@@ -713,7 +722,7 @@ tx adjust_cdp_burn(
         redeemer: UnitDatum {},
     }
 
-    // Updated CDP UTxO (less debt, possibly less collateral)
+    // Updated CDP UTxO (less debt)
     output cdp_update {
         to: CdpUserAddr,
         amount: Ada(new_collateral) + cdp_nft,
@@ -740,7 +749,7 @@ tx adjust_cdp_burn(
         datum: UnitDatum {},
     }
 
-    // User gets freed collateral (if withdrawing) + change
+    // User change
     output change {
         to: User,
         amount: payment + cdp - Ada(new_collateral) - cdp_nft - fees - repay_total,
@@ -885,10 +894,11 @@ tx close_cdp(
 // Withdraw ADA collateral from a CDP (debtAdjustment = 0, collateralAdjustment < 0).
 // Because the iAsset is Pyth-priced, this runs the Pyth price check via TWO 0-amount
 // withdrawals: the Pyth-state-update validator (redeemer = [pythMessage]) and the
-// per-iAsset feed validator (redeemer = {derivedPrice, unit}). No treasury (no minting
+// pair's feed validator (redeemer = {derivedPrice, unit}). No treasury (no minting
 // of new debt — only the accrued interest is minted to the collector).
-/// Withdraw ADA collateral from a CDP. Runs the Pyth price check via two withdrawal-validator
-/// executions and settles accrued interest; the caller supplies the Pyth price message.
+/// Withdraw collateral from an ADA-collateral CDP. Runs the Pyth price check via two
+/// withdrawal-validator executions and settles accrued interest; the caller supplies the
+/// Pyth price message.
 tx withdraw_cdp(
     /// Owner payment public key hash (28 bytes).
     owner_pkh: Bytes,
@@ -912,11 +922,13 @@ tx withdraw_cdp(
     accumulator: Int,
     /// Pyth price update message (opaque blob) consumed by the Pyth state-update withdrawal.
     pyth_message: Bytes,
-    /// Off-chain-derived price numerator asserted by the per-iAsset feed withdrawal.
+    /// POSIX time (ms) of the Pyth price update; the validity window is [ts−20s, ts+280s].
+    pyth_timestamp_ms: Int,
+    /// Off-chain-derived price numerator asserted by the feed withdrawal.
     feed_price_a: Int,
-    /// Off-chain-derived price denominator asserted by the per-iAsset feed withdrawal.
+    /// Off-chain-derived price denominator asserted by the feed withdrawal.
     feed_price_b: Int,
-    /// Reference UTxO carrying the per-iAsset Pyth feed validator script.
+    /// Reference UTxO carrying the Pyth feed validator script of this iAsset/collateral pair.
     feed_val_ref: UtxoRef,
     /// Reference UTxO with the iAsset configuration datum.
     iasset_config_utxo: UtxoRef,
@@ -934,9 +946,11 @@ tx withdraw_cdp(
         },
     }
 
+    // The Pyth state validator bounds the price's age: the window must sit within
+    // 20 s before and 280 s after the price update.
     validity {
-        since_slot: tip_slot(),
-        until_slot: tip_slot() + 600,
+        since_slot: time_to_slot(pyth_timestamp_ms - 20000),
+        until_slot: time_to_slot(pyth_timestamp_ms + 280000),
     }
 
     reference cdp_spend_script {
@@ -956,7 +970,7 @@ tx withdraw_cdp(
         ref: pyth_state_withdraw_ref,
     }
 
-    // Per-iAsset Pyth feed validator ref script.
+    // Pyth feed validator ref script for this iAsset/collateral pair.
     reference feed_ref {
         ref: feed_val_ref,
     }
@@ -1076,8 +1090,9 @@ tx withdraw_cdp(
 // Constr(4) redeemer, returned with an OutRef-based datum), the accrued interest goes to
 // the Interest Collector, and the rest of the newly minted iAsset goes to the user. The
 // Pyth price is asserted via the two 0-amount withdrawals (same as withdraw_cdp).
-/// Borrow more iAsset against a CDP. Pays the debt-minting fee to the treasury, settles
-/// accrued interest, and runs the Pyth price check; the caller supplies the Pyth message.
+/// Borrow more iAsset against an ADA-collateral CDP. Pays the debt-minting fee to the
+/// treasury, settles accrued interest, and runs the Pyth price check; the caller supplies
+/// the Pyth message.
 tx borrow_cdp(
     /// Owner payment public key hash (28 bytes).
     owner_pkh: Bytes,
@@ -1113,11 +1128,13 @@ tx borrow_cdp(
     accumulator: Int,
     /// Pyth price update message (opaque blob) consumed by the Pyth state-update withdrawal.
     pyth_message: Bytes,
-    /// Off-chain-derived price numerator asserted by the per-iAsset feed withdrawal.
+    /// POSIX time (ms) of the Pyth price update; the validity window is [ts−20s, ts+280s].
+    pyth_timestamp_ms: Int,
+    /// Off-chain-derived price numerator asserted by the feed withdrawal.
     feed_price_a: Int,
-    /// Off-chain-derived price denominator asserted by the per-iAsset feed withdrawal.
+    /// Off-chain-derived price denominator asserted by the feed withdrawal.
     feed_price_b: Int,
-    /// Reference UTxO carrying the per-iAsset Pyth feed validator script.
+    /// Reference UTxO carrying the Pyth feed validator script of this iAsset/collateral pair.
     feed_val_ref: UtxoRef,
     /// Reference UTxO with the iAsset configuration datum.
     iasset_config_utxo: UtxoRef,
@@ -1150,9 +1167,11 @@ tx borrow_cdp(
         },
     }
 
+    // The Pyth state validator bounds the price's age: the window must sit within
+    // 20 s before and 280 s after the price update.
     validity {
-        since_slot: tip_slot(),
-        until_slot: tip_slot() + 600,
+        since_slot: time_to_slot(pyth_timestamp_ms - 20000),
+        until_slot: time_to_slot(pyth_timestamp_ms + 280000),
     }
 
     reference cdp_spend_script {
@@ -1726,9 +1745,11 @@ tx create_staking(
 // Add or remove INDY from an existing staking position. Co-spends BOTH the Staking
 // Manager (redeemer StUpdateTotalStake) and the Position (redeemer
 // StAdjustStakedAmount{delta}); the manager's totalStake moves by the same delta.
-// Both UTxOs carry structured datums. The Collector validator is NOT involved.
+// The position's pending ADA reward is paid out of the manager and its snapshot moves
+// up to the manager's. The Collector validator is NOT involved.
 /// Add or remove INDY from an existing staking position, co-updating the staking
-/// manager's total stake. Positive amount deposits INDY, negative withdraws it.
+/// manager's total stake and paying out the position's pending ADA reward. Positive
+/// amount deposits INDY, negative withdraws it. Positions with vote-locks are unsupported.
 tx adjust_staking(
     /// Owner payment public key hash (28 bytes).
     owner_pkh: Bytes,
@@ -1742,13 +1763,17 @@ tx adjust_staking(
     position_utxo: UtxoRef,
     /// Current StakingManagerContent.totalStake value, read off-chain.
     old_total_stake: Int,
-    /// Current snapshotAda value to record on both updated datums.
+    /// Manager's current snapshotAda value, recorded on both updated datums.
     snapshot_ada: Int,
-    /// Position's current lockedAmount list to preserve (empty in the common no-vote case).
+    /// Pending ADA reward in lovelace, paid from the manager to the user: floor of
+    /// (manager snapshotAda − position snapshotAda) × staked INDY / 10^12.
+    reward_lovelace: Int,
+    /// Position's lockedAmount list; must be empty (tx3 cannot encode populated vote-locks).
     position_locked: List<Tuple<Int, LockedEntry>>,
 ) {
     locals {
         indy_change: AnyAsset(indy_policy_id, indy_asset_name, adjust_amount),
+        reward: Ada(reward_lovelace),
         current_snapshot: RewardSnapshot {
             rs_snapshot_ada: snapshot_ada,
         },
@@ -1785,10 +1810,10 @@ tx adjust_staking(
         min_amount: fees + indy_change,
     }
 
-    // Updated Staking Manager — totalStake adjusted, snapshot unchanged.
+    // Updated Staking Manager — totalStake adjusted, reward paid out, snapshot unchanged.
     output manager_update {
         to: StakingScript,
-        amount: manager,
+        amount: manager - reward,
         datum: StakingDatum::StakingManager {
             sm_content: StakingManagerContent {
                 st_total_stake: old_total_stake + adjust_amount,
@@ -1797,7 +1822,7 @@ tx adjust_staking(
         },
     }
 
-    // Updated Staking Position — INDY balance changed, datum preserved.
+    // Updated Staking Position — INDY balance changed, snapshot moved to the manager's.
     output position_update {
         to: StakingScript,
         amount: position + indy_change,
@@ -1810,10 +1835,10 @@ tx adjust_staking(
         },
     }
 
-    // User change (receives withdrawn INDY when adjust_amount < 0)
+    // User change: the pending reward, plus withdrawn INDY when adjust_amount < 0
     output change {
         to: User,
-        amount: payment - fees - indy_change,
+        amount: payment - fees - indy_change + reward,
     }
 
     collateral {
@@ -1831,8 +1856,9 @@ tx adjust_staking(
 // ============================================================
 // Close a staking position entirely and withdraw all INDY + earned ADA rewards.
 // Co-spends the Staking Manager (redeemer StUpdateTotalStake) alongside the Position
-// (redeemer StUnstake), BURNS the position's STAKING_POSITION NFT, and decreases the
-// manager's totalStake by the unstaked amount. The Collector is not involved.
+// (redeemer StUnstake), BURNS the position's STAKING_POSITION NFT, decreases the
+// manager's totalStake by the unstaked amount and pays the pending ADA reward out of the
+// manager. The Collector is not involved.
 /// Close a staking position entirely, burning its NFT and withdrawing all staked INDY
 /// plus accumulated ADA rewards.
 tx unstake(
@@ -1848,9 +1874,13 @@ tx unstake(
     snapshot_ada: Int,
     /// Position's current staked INDY, used to decrease the manager's totalStake.
     unstake_amount: Int,
+    /// Pending ADA reward in lovelace, paid from the manager to the user: floor of
+    /// (manager snapshotAda − position snapshotAda) × unstake_amount / 10^12.
+    reward_lovelace: Int,
 ) {
     locals {
         staking_position_nft: AnyAsset(staking_position_policy_id, staking_position_name, 1),
+        reward: Ada(reward_lovelace),
         current_snapshot: RewardSnapshot {
             rs_snapshot_ada: snapshot_ada,
         },
@@ -1895,10 +1925,10 @@ tx unstake(
         redeemer: UnitDatum {},
     }
 
-    // Updated Staking Manager — totalStake reduced, snapshot unchanged.
+    // Updated Staking Manager — totalStake reduced, reward paid out, snapshot unchanged.
     output manager_update {
         to: StakingScript,
-        amount: manager,
+        amount: manager - reward,
         datum: StakingDatum::StakingManager {
             sm_content: StakingManagerContent {
                 st_total_stake: old_total_stake - unstake_amount,
@@ -1907,10 +1937,10 @@ tx unstake(
         },
     }
 
-    // User gets back all INDY + the position's ADA (the NFT is burned, not returned).
+    // User gets back all INDY, the position's ADA and the pending reward (the NFT is burned).
     output payout {
         to: User,
-        amount: payment + position - fees - staking_position_nft,
+        amount: payment + position - fees - staking_position_nft + reward,
     }
 
     collateral {
