@@ -1742,20 +1742,20 @@ tx create_staking(
 // ============================================================
 // 10. ADJUST STAKING POSITION
 // ============================================================
-// Add or remove INDY from an existing staking position. Co-spends BOTH the Staking
-// Manager (redeemer StUpdateTotalStake) and the Position (redeemer
-// StAdjustStakedAmount{delta}); the manager's totalStake moves by the same delta.
-// The position's pending ADA reward is paid out of the manager and its snapshot moves
-// up to the manager's. The Collector validator is NOT involved.
-/// Add or remove INDY from an existing staking position, co-updating the staking
-/// manager's total stake and paying out the position's pending ADA reward. Positive
-/// amount deposits INDY, negative withdraws it. Positions with vote-locks are unsupported.
+// Add INDY to an existing staking position. Co-spends BOTH the Staking Manager
+// (redeemer StUpdateTotalStake) and the Position (redeemer StAdjustStakedAmount{delta});
+// the manager's totalStake moves by the same delta. The position's pending ADA reward is
+// paid out of the manager and its snapshot moves up to the manager's. The Collector
+// validator is NOT involved. Withdrawing INDY is `withdraw_staking`.
+/// Add INDY to an existing staking position, co-updating the staking manager's total
+/// stake and paying out the position's pending ADA reward. Deposit only: use
+/// withdraw_staking to remove INDY. Positions with vote-locks are unsupported.
 tx adjust_staking(
     /// Owner payment public key hash (28 bytes).
     owner_pkh: Bytes,
     /// INDY token asset name held by the staking position.
     indy_asset_name: Bytes,
-    /// Signed INDY amount delta (positive adds stake, negative removes).
+    /// INDY amount to add to the position; must be positive.
     adjust_amount: Int,
     /// Current Staking Manager UTxO co-spent to update totalStake.
     manager_utxo: UtxoRef,
@@ -1804,7 +1804,7 @@ tx adjust_staking(
         },
     }
 
-    // User provides more INDY (if adding) + fees
+    // User provides the added INDY + fees
     input* payment {
         from: User,
         min_amount: fees + indy_change,
@@ -1835,10 +1835,121 @@ tx adjust_staking(
         },
     }
 
-    // User change: the pending reward, plus withdrawn INDY when adjust_amount < 0
+    // User change: the payment minus the added INDY and fees, plus the pending reward
     output change {
         to: User,
         amount: payment - fees - indy_change + reward,
+    }
+
+    collateral {
+        from: User,
+        min_amount: Ada(5000000),
+    }
+
+    signers {
+        owner_pkh,
+    }
+}
+
+// ============================================================
+// 10b. WITHDRAW STAKED INDY
+// ============================================================
+// Remove part of the INDY from an existing staking position. The same co-spend as
+// adjust_staking, with a negative StAdjustStakedAmount delta. The user's payment input
+// only covers fees: the withdrawn INDY leaves the position into the user's change, so a
+// wallet holding no loose INDY can withdraw. To remove everything, use `unstake`.
+/// Withdraw part of the INDY from an existing staking position, co-updating the staking
+/// manager's total stake and paying out the position's pending ADA reward. Positions with
+/// vote-locks are unsupported.
+tx withdraw_staking(
+    /// Owner payment public key hash (28 bytes).
+    owner_pkh: Bytes,
+    /// INDY token asset name held by the staking position.
+    indy_asset_name: Bytes,
+    /// INDY amount to withdraw; positive and less than the position's staked INDY.
+    withdraw_amount: Int,
+    /// Current Staking Manager UTxO co-spent to update totalStake.
+    manager_utxo: UtxoRef,
+    /// Existing Staking Position UTxO to withdraw from.
+    position_utxo: UtxoRef,
+    /// Current StakingManagerContent.totalStake value, read off-chain.
+    old_total_stake: Int,
+    /// Manager's current snapshotAda value, recorded on both updated datums.
+    snapshot_ada: Int,
+    /// Pending ADA reward in lovelace, paid from the manager to the user: floor of
+    /// (manager snapshotAda − position snapshotAda) × staked INDY / 10^12.
+    reward_lovelace: Int,
+    /// Position's lockedAmount list; must be empty (tx3 cannot encode populated vote-locks).
+    position_locked: List<Tuple<Int, LockedEntry>>,
+) {
+    locals {
+        indy_out: AnyAsset(indy_policy_id, indy_asset_name, withdraw_amount),
+        reward: Ada(reward_lovelace),
+        current_snapshot: RewardSnapshot {
+            rs_snapshot_ada: snapshot_ada,
+        },
+    }
+
+    validity {
+        since_slot: tip_slot(),
+        until_slot: tip_slot() + 600,
+    }
+
+    reference staking_script {
+        ref: staking_ref,
+    }
+
+    // Spend Staking Manager UTxO (totalStake decreases by withdraw_amount)
+    input manager {
+        ref: manager_utxo,
+        datum_is: StakingDatum,
+        redeemer: StakingRedeemer::StUpdateTotalStake {},
+    }
+
+    // Spend Staking Position UTxO (staked amount decreases by withdraw_amount)
+    input position {
+        ref: position_utxo,
+        datum_is: StakingDatum,
+        redeemer: StakingRedeemer::StAdjustStakedAmount {
+            st_amount: 0 - withdraw_amount,
+        },
+    }
+
+    // User provides ADA for fees only
+    input* payment {
+        from: User,
+        min_amount: fees,
+    }
+
+    // Updated Staking Manager — totalStake reduced, reward paid out, snapshot unchanged.
+    output manager_update {
+        to: StakingScript,
+        amount: manager - reward,
+        datum: StakingDatum::StakingManager {
+            sm_content: StakingManagerContent {
+                st_total_stake: old_total_stake - withdraw_amount,
+                st_manager_snapshot: current_snapshot,
+            },
+        },
+    }
+
+    // Updated Staking Position — INDY reduced, snapshot moved to the manager's.
+    output position_update {
+        to: StakingScript,
+        amount: position - indy_out,
+        datum: StakingDatum::StakingPosition {
+            sp_content: StakingPositionContent {
+                st_owner: owner_pkh,
+                st_locked_amount: position_locked,
+                st_position_snapshot: current_snapshot,
+            },
+        },
+    }
+
+    // User change: the withdrawn INDY and the pending reward, less fees
+    output change {
+        to: User,
+        amount: payment - fees + indy_out + reward,
     }
 
     collateral {

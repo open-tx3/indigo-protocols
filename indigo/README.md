@@ -29,7 +29,8 @@ This implementation was built from on-chain analysis and verified against real m
 | `adjust_sp_account` | *[BLOCKED — tx3 u64 integer ceiling]* Request a Stability Pool deposit / withdrawal |
 | `close_sp_account` | *[BLOCKED — tx3 u64 integer ceiling]* Request closing a Stability Pool account |
 | `create_staking` | Stake INDY governance tokens, minting a position NFT |
-| `adjust_staking` | Add or remove INDY from an existing staking position, paying out its pending ADA reward |
+| `adjust_staking` | Add INDY to an existing staking position, paying out its pending ADA reward |
+| `withdraw_staking` | Withdraw part of the INDY from an existing staking position, paying out its pending ADA reward |
 | `unstake` | Close a staking position, withdrawing INDY plus its pending ADA reward |
 
 > Opening a new CDP (`create_cdp`) is **not implemented** in V3: its 11-field creator redeemer
@@ -42,7 +43,7 @@ This implementation was built from on-chain analysis and verified against real m
 - **Plutus language.** All V3 validators (CDP spend, interest collection, treasury, stability pool, staking, Pyth state-withdraw) are **PlutusV3**; the minting policies (iAsset, CDP NFT, staking) remain **PlutusV2** and INDY is a native timelock script (verified on-chain).
 - **ADA-collateral CDPs only.** The CDP transactions write ADA as the CDP's collateral asset, so they work on ADA-collateral CDPs only. A CDP backed by another collateral asset (NIGHT, USDCx, …) is rejected by the validator.
 - **Deposit and repay need no price check.** `adjust_cdp_mint` only deposits collateral and `adjust_cdp_burn` only repays debt. Borrowing (`borrow_cdp`) and withdrawing collateral (`withdraw_cdp`) need the Pyth price check.
-- **Vote-locked staking positions.** `adjust_staking` cannot rewrite a position whose vote-lock list is populated, because tx3 cannot yet encode that list. It supports positions without vote-locks only.
+- **Vote-locked staking positions.** `adjust_staking` and `withdraw_staking` cannot rewrite a position whose vote-lock list is populated, because tx3 cannot yet encode that list. It supports positions without vote-locks only.
 - **Double-wrapped datums.** CDP datums are double-wrapped (`Constr(0, [Constr(0, [fields...])])`), which the type definitions reflect.
 - **Network profile required.** Policy IDs, reference script UTxOs, and script addresses must be configured per network in the trix profile.
 - **Reference scripts.** Eleven reference-script UTxOs are configured in the env: CDP spend, CDP creator, collector, iAsset mint, CDP NFT mint, stability pool, staking, staking-position mint, interest collection (V3), Pyth state-withdraw (V3), and treasury (V3). The price-checked CDP ops (`withdraw_cdp` / `borrow_cdp`) additionally take the Pyth feed validator ref for the CDP's iAsset/collateral pair.
@@ -117,17 +118,17 @@ The feed validator is per iAsset/collateral pair, not per iAsset: the collateral
 | `out_pkh`, `out_stake: Bytes` | The user's output address as payment + stake key hashes (replaces a single `Address`). |
 | `account_utxo: UtxoRef` | The user's SP account UTxO (adjust / close). |
 
-### Staking ops — `create_staking`, `adjust_staking`, `unstake`
+### Staking ops — `create_staking`, `adjust_staking`, `withdraw_staking`, `unstake`
 
 | Parameter | Source |
 |---|---|
 | `manager_utxo: UtxoRef` | The singleton Staking Manager UTxO, co-spent to update the total stake (queried). |
-| `position_utxo: UtxoRef` | The user's staking position UTxO (adjust / unstake). |
+| `position_utxo: UtxoRef` | The user's staking position UTxO (adjust / withdraw / unstake). |
 | `old_total_stake: Int` | Current Manager total stake, read from the Manager datum. |
 | `current_snapshot_ada` / `snapshot_ada: Int` | Reward-snapshot ADA from the Manager datum. |
-| `indy_amount` / `adjust_amount` / `unstake_amount: Int` | INDY staked / added-removed / withdrawn. |
-| `reward_lovelace: Int` | Pending ADA reward (adjust / unstake), paid from the Manager to the user: floor of (Manager snapshot − position snapshot) × the position's staked INDY / 10^12. |
-| `position_locked: List<Tuple<Int, LockedEntry>>` | The position's vote-lock list (adjust). It must be empty, passed as `{"list": []}`. Positions with vote-locks are unsupported. |
+| `indy_amount` / `adjust_amount` / `withdraw_amount` / `unstake_amount: Int` | INDY staked / added / partly withdrawn / fully withdrawn. Each is positive. |
+| `reward_lovelace: Int` | Pending ADA reward (adjust / withdraw / unstake), paid from the Manager to the user: floor of (Manager snapshot − position snapshot) × the position's staked INDY / 10^12. |
+| `position_locked: List<Tuple<Int, LockedEntry>>` | The position's vote-lock list (adjust / withdraw). It must be empty, passed as `{"list": []}`. Positions with vote-locks are unsupported. |
 
 INDY and staking-position token identifiers come from the network profile, not caller params.
 
