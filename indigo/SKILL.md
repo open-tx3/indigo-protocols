@@ -20,7 +20,7 @@ dependencies:
     description: The settlement time, the new interest accumulator and the accrued interest of the CDP at that time, as Indigo's own interest computation (its app or SDK) produces them from the interest oracle and the CDP datum. They are not read from one UTxO and cannot be estimated.
     required_for: [adjust_cdp_mint, adjust_cdp_burn, close_cdp, withdraw_cdp, borrow_cdp]
   - id: pyth-price-update
-    description: A fresh signed Pyth price update for the CDP's iAsset and collateral pair (the message bytes and its time), the price numerator and denominator Indigo's feed validator derives from it, and that feed validator's reward address and reference script UTxO, obtained through Indigo's own price flow (its app or SDK) within a few minutes of preparing.
+    description: A fresh signed Pyth price update for the CDP's iAsset and collateral pair (the message bytes and its time), the price numerator and denominator Indigo's feed validator derives from it, and that feed validator's reward address and reference script UTxO, obtained through Indigo's own price flow (its app or SDK) and under about four minutes old when preparing.
     required_for: [withdraw_cdp, borrow_cdp]
   - id: treasury-state
     description: One current Treasury UTxO and the debt-minting fee for the borrow, which the iAsset's configuration sets, as Indigo's own computation (its app or SDK) produces it.
@@ -122,13 +122,17 @@ You prepare an unsigned transaction. Nothing is signed or submitted.
   `floor((manager snapshot − position snapshot) × staked INDY ÷ 10^12)`
   lovelace, with staked INDY in base units.
 - **The interest accumulator** (`accumulator`) is a scaled counter with no
-  unit. Pass it exactly as Indigo's interest computation gives it.
+  unit. Pass it exactly as Indigo's interest computation gives it. It is far
+  above 2^53 (9,007,199,254,740,992), and a host that parses arguments as
+  floating-point numbers silently rounds an integer that large; After
+  preparation says how to check it.
 - **Times** (`timestamp_ms`, `pyth_timestamp_ms`) are POSIX milliseconds.
 - Repeat amounts back before preparing, for example "100 INDY
   (100,000,000 base units)" or "50 ADA (50,000,000 lovelace)".
 - **Compute with exact integers.** Several values here exceed what
   floating-point numbers hold exactly. Multiply first, then divide, and
-  round down. Pass every amount as an exact integer.
+  round down. Pass every amount as an exact integer, as a JSON number, never
+  as a string.
 - The network fee is lovelace, and you do not choose it.
 
 ## Argument preparation
@@ -181,8 +185,12 @@ no reward yet.
   the fee and the change's minimum ADA come from the wallet's ADA less what
   the reward covers, so a position with no pending reward needs about 3 ADA
   besides the collateral.
-- `indy_asset_name`: INDY's token name in hex, `494e4459`. It must equal the
-  INDY token name of the deployment.
+- `indy_asset_name`: the deployment's INDY token name in hex. Take it from
+  the INDY row of the README's Deployment section for the network the
+  consumer states (`494e4459`, which is `INDY`, where that section lists
+  it), or from the INDY name the consumer shows for the deployment. When neither gives it,
+  stop and say the INDY token of this deployment is not known; do not ask
+  the user for it.
 - `adjust_amount`: the INDY to add, in base units, greater than zero. Ask the
   user.
 - `manager_utxo`, `old_total_stake`, `snapshot_ada`: the current Staking
@@ -204,7 +212,8 @@ no reward yet.
 
 - `User`, `owner_pkh`: as above. The wallet needs no INDY; the fee and the
   change's minimum ADA come from its ADA less what the reward covers.
-- `indy_asset_name`: `494e4459`, as in `adjust_staking`.
+- `indy_asset_name`: the deployment's INDY token name, as in
+  `adjust_staking`.
 - `withdraw_amount`: the INDY to take out, in base units, greater than zero
   and less than the position's staked INDY. When the user wants all of it,
   use `unstake` instead.
@@ -254,8 +263,10 @@ The settlement values come from Indigo's interest computation for this CDP
 at this time (dependency `interest-settlement`):
 
 - `timestamp_ms`: the settlement time, the current time in POSIX
-  milliseconds. The transaction is valid from the chain tip for 600 slots,
-  and the time must fall inside that window.
+  milliseconds. In `adjust_cdp_mint`, `adjust_cdp_burn` and `close_cdp` the
+  transaction is valid from the chain tip for 600 slots, and the time must
+  fall inside that window; `withdraw_cdp` and `borrow_cdp` set their own
+  window from the price update.
 - `accumulator`: the interest accumulator at `timestamp_ms`.
 - `interest_fee`: the iAsset interest the CDP accrued since its datum's
   interest snapshot, minted to the Interest Collection validator.
@@ -263,12 +274,19 @@ at this time (dependency `interest-settlement`):
 Never approximate these three: the validator recomputes them and rejects
 the transaction when they differ.
 
+The transaction builder cannot mint or burn an amount of zero. When
+`interest_fee` is `0` (a CDP with no debt, or one settled moments ago),
+`adjust_cdp_mint` and `withdraw_cdp`, which mint only the interest, cannot
+be built now. Stop and say so: the user can try again once interest has
+accrued, or make the change in Indigo's app.
+
 #### Arguments
 
 - `User`, `owner_pkh`: as above. The wallet must hold `collateral_change`
   lovelace plus the fee, besides the collateral.
 - `collateral_change`: the ADA to deposit, in lovelace, greater than zero.
   Ask the user.
+- `interest_fee` must be greater than zero; when it is `0`, stop, as above.
 - `minted_change`: `0`. `mint_to_user`: `0`.
 - `new_collateral`: the lovelace in `cdp_utxo` plus `collateral_change`.
 - `new_minted_total`: the datum's debt plus `interest_fee`.
@@ -283,8 +301,10 @@ Read the CDP, its references and the settlement values as in
 - `User`, `owner_pkh`: as above. The wallet must hold the repaid iAsset
   (`burn_amount + interest_fee`) and a few ADA for the fee.
 - The repay: ask the user how much iAsset to repay, in base units. It must
-  exceed `interest_fee` and must not exceed the debt plus `interest_fee`;
-  to repay everything and take the ADA back, use `close_cdp`.
+  exceed `interest_fee` and be less than the debt plus `interest_fee`, so
+  some debt stays. To repay everything, use `close_cdp`, which also returns
+  the ADA; never repay the whole debt here, since a CDP left with no debt
+  cannot be closed or changed through this interface.
 - `minted_change`: minus the repay.
 - `collateral_change`: `0`.
 - `burn_amount`: the repay minus `interest_fee`; the rest of the repay pays
@@ -302,7 +322,10 @@ configuration.
 
 - `User`, `owner_pkh`: as above. The wallet must hold `burn_amount +
   interest_fee` of the iAsset and a few ADA for the fee.
-- `burn_amount`: the whole debt in the CDP's datum.
+- `burn_amount`: the whole debt in the CDP's datum. When that debt is `0`,
+  stop: the transaction builder cannot burn an amount of zero, so this
+  interface cannot close a CDP that has no debt. Say so, and point the user
+  to Indigo's app.
 - `interest_fee`, `timestamp_ms`: the settlement values.
 - `collateral_asset_utxo`, `interest_oracle_utxo`: the collateral-asset state
   and interest oracle reference UTxOs.
@@ -314,7 +337,9 @@ user.
 
 Read the CDP, its references and the settlement values as in
 `adjust_cdp_mint`; `collateral_asset_utxo` is the collateral-asset state
-UTxO.
+UTxO. `timestamp_ms` must fall inside the price update's window below, not
+a 600-slot window. `interest_fee` must be greater than zero; when it is `0`,
+stop, as `adjust_cdp_mint` says.
 
 - `User`, `owner_pkh`: as above. The wallet needs a few ADA for the fee.
 - The withdrawal: ask the user how much ADA to take out, in lovelace. The
@@ -345,7 +370,9 @@ yourself.
 ### `borrow_cdp`
 
 Read the CDP, its references, the settlement values and the price update as
-in `withdraw_cdp`.
+in `withdraw_cdp`; `timestamp_ms` must fall inside the price update's window.
+A zero `interest_fee` does not stop a borrow, since it mints the borrowed
+iAsset as well.
 
 - `User`, `owner_pkh`: as above. The wallet needs a few ADA for the fee.
 - `debt_adjustment`: the iAsset to borrow, in base units, greater than zero.
@@ -416,7 +443,8 @@ and do not ask for its arguments.
   Indigo's validator rejects any estimate, so I can't prepare this CDP
   change. Indigo's app can make it for you."
 - `pyth-price-update`: produced by Indigo's own price flow (its app or SDK)
-  from Pyth's price service, minutes before preparing; ask the user, or a
+  from Pyth's price service, under about four minutes before preparing (the
+  transaction expires 280 seconds after the update); ask the user, or a
   tool the consumer offers, for the message, its time, the price pair and the
   feed validator. When they cannot be obtained, say: "This change needs a
   fresh signed price update from Pyth that I can't obtain, so I can't prepare
@@ -456,6 +484,13 @@ the deposit, repay and close transactions are valid for 600 slots after the
 tip at preparation; a withdrawal or borrow only until 280 seconds after its
 price update. Past the window, rebuild.
 
+For every CDP transaction that takes an `accumulator`, compare the
+accumulator in the decoded CDP output datum with the value Indigo's
+computation gave you, digit for digit. When they differ, the host rounded
+it: stop, discard the transaction, and say it cannot be prepared exactly
+through this host. Do not retry with the value as a string, and do not let
+the user sign it.
+
 Tell the user to check in their wallet, before signing, that it is on the
 deployment's network, that the tokens and ADA leaving the wallet are what
 they agreed plus the fee, that what they receive (policy ID, token and
@@ -475,6 +510,11 @@ their wallet.
 - Do not choose a network silently. When the network is unclear, ask.
 - Do not estimate the accumulator, the interest, the debt-minting fee or the
   price pair, and do not reuse a price update past its window.
+- Do not prepare `adjust_cdp_mint` or `withdraw_cdp` when `interest_fee` is
+  `0`, `close_cdp` on a CDP with no debt, or an `adjust_cdp_burn` that repays
+  the whole debt.
+- Do not offer a transaction whose decoded accumulator differs from the one
+  you passed.
 - Do not take datum values from another UTxO, a cache or an earlier read;
   take them from the UTxO you pass.
 - Do not compute with floating point, and do not round a reward up.
