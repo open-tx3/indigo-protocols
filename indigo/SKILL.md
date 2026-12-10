@@ -99,8 +99,12 @@ You prepare an unsigned transaction. Nothing is signed or submitted.
    transaction on an existing position or CDP only when that owner equals
    the user's payment key hash; otherwise stop and say the wallet does not
    own it.
-7. Agree every amount with the user, and show what they will pay and
-   receive, as Argument preparation computes it, before preparing.
+7. Agree the user's own amount with them before preparing, and show what
+   they will pay and receive, as Argument preparation computes it. For a CDP
+   transaction, the part that depends on the accrued interest comes from
+   settlement values obtained only after that agreement, immediately before
+   preparing; show it with the prepared transaction, and when the user does
+   not accept it, obtain fresh values and prepare again.
 
 ## Units
 
@@ -125,7 +129,7 @@ You prepare an unsigned transaction. Nothing is signed or submitted.
   unit. Pass it exactly as Indigo's interest computation gives it. It is far
   above 2^53 (9,007,199,254,740,992), and a host that parses arguments as
   floating-point numbers silently rounds an integer that large; After
-  preparation says how to check it.
+  preparation says how to check the transaction for it.
 - **Times** (`timestamp_ms`, `pyth_timestamp_ms`) are POSIX milliseconds.
 - Repeat amounts back before preparing, for example "100 INDY
   (100,000,000 base units)" or "50 ADA (50,000,000 lovelace)".
@@ -264,9 +268,10 @@ at this time (dependency `interest-settlement`):
 
 - `timestamp_ms`: the settlement time, the current time in POSIX
   milliseconds. In `adjust_cdp_mint`, `adjust_cdp_burn` and `close_cdp` the
-  transaction is valid from the chain tip for 600 slots, and the time must
-  fall inside that window; `withdraw_cdp` and `borrow_cdp` set their own
-  window from the price update.
+  transaction is valid from the chain tip at preparation for 600 slots, and
+  the time must fall inside that window, so it must not be earlier than the
+  tip when you prepare; `withdraw_cdp` and `borrow_cdp` set their own window
+  from the price update.
 - `accumulator`: the interest accumulator at `timestamp_ms`.
 - `interest_fee`: the iAsset interest the CDP accrued since its datum's
   interest snapshot, minted to the Interest Collection validator.
@@ -274,11 +279,21 @@ at this time (dependency `interest-settlement`):
 Never approximate these three: the validator recomputes them and rejects
 the transaction when they differ.
 
+Obtain the settlement values last: after the user has agreed their own
+amount and after every other read, immediately before preparing. Then check
+the bounds below, compute the amounts that depend on them and prepare at
+once, without waiting on the user in between. When the user changes the
+amount, or anything else delays preparation, obtain them again; never
+prepare with settlement values from before a pause, since the chain tip
+moves past them and the transaction is then rejected.
+
 The transaction builder cannot mint or burn an amount of zero. When
 `interest_fee` is `0` (a CDP with no debt, or one settled moments ago),
 `adjust_cdp_mint` and `withdraw_cdp`, which mint only the interest, cannot
-be built now. Stop and say so: the user can try again once interest has
-accrued, or make the change in Indigo's app.
+be built now. Stop and say so. A CDP with debt can try again once interest
+has accrued; a CDP with no debt never accrues any, so through this
+interface it can only take a borrow (`borrow_cdp`). Either way, Indigo's
+app can make the change.
 
 #### Arguments
 
@@ -304,7 +319,8 @@ Read the CDP, its references and the settlement values as in
   exceed `interest_fee` and be less than the debt plus `interest_fee`, so
   some debt stays. To repay everything, use `close_cdp`, which also returns
   the ADA; never repay the whole debt here, since a CDP left with no debt
-  cannot be closed or changed through this interface.
+  can then only take a borrow through this interface: it cannot be closed,
+  topped up or withdrawn from here.
 - `minted_change`: minus the repay.
 - `collateral_change`: `0`.
 - `burn_amount`: the repay minus `interest_fee`; the rest of the repay pays
@@ -371,6 +387,8 @@ yourself.
 
 Read the CDP, its references, the settlement values and the price update as
 in `withdraw_cdp`; `timestamp_ms` must fall inside the price update's window.
+For both, obtain the price update and the settlement values last, as
+`adjust_cdp_mint` says, and prepare at once.
 A zero `interest_fee` does not stop a borrow, since it mints the borrowed
 iAsset as well.
 
@@ -457,20 +475,21 @@ and do not ask for its arguments.
 
 ## After preparation
 
-The result is an unsigned transaction and a summary decoded from its bytes.
-Tell the user what the summary shows:
+The result is an unsigned transaction, as bytes. A consumer may also show a
+summary of its inputs and outputs: addresses, ADA and tokens. Such a
+summary shows no datum, so it cannot show a total stake, a debt or an
+accumulator. Tell the user what the summary shows, where it shows it:
 
-- for a staking transaction: the Staking Manager spent and returned with its
-  total stake changed by exactly the INDY added or removed and the reward
-  paid out of it; the position created, updated or closed, with the position
-  token minted or burned; and the INDY, the reward and the change the user
-  receives;
+- for a staking transaction: the Staking Manager spent and returned to the
+  same address, with the reward paid out of its ADA; the position created,
+  updated or closed, with its INDY and the position token minted or burned;
+  and the INDY, the reward and the change the user receives;
 - for a CDP transaction: the CDP spent and returned to the same address with
-  the new ADA and debt (or burned with its token on a close); the iAsset
-  minted or burned; the Interest Collection UTxO spent and returned with
-  `interest_fee` more iAsset; for a borrow, the Treasury returned with
-  `treasury_fee`; for a price-checked change, the two zero-amount
-  withdrawals that run the price check;
+  its new ADA (or its token burned on a close); the iAsset minted or burned;
+  the Interest Collection UTxO spent and returned with `interest_fee` more
+  iAsset; for a borrow, the Treasury returned with `treasury_fee`; for a
+  price-checked change, the two zero-amount withdrawals that run the price
+  check;
 - the required signer, the collateral, the validity window where there is
   one, and the network fee.
 
@@ -484,12 +503,23 @@ the deposit, repay and close transactions are valid for 600 slots after the
 tip at preparation; a withdrawal or borrow only until 280 seconds after its
 price update. Past the window, rebuild.
 
-For every CDP transaction that takes an `accumulator`, compare the
-accumulator in the decoded CDP output datum with the value Indigo's
-computation gave you, digit for digit. When they differ, the host rounded
-it: stop, discard the transaction, and say it cannot be prepared exactly
-through this host. Do not retry with the value as a string, and do not let
-the user sign it.
+For every CDP transaction that takes an `accumulator`, check that the
+transaction's bytes carry the exact value Indigo's computation gave you:
+
+- Convert the accumulator to hexadecimal with exact integer arithmetic (a
+  code tool if you have one; never by estimate). A value from 2^32 up to
+  2^64 is written in the bytes as `1b` followed by that hex padded to 16
+  digits. For example, `424028677343797503` is `1b05e273d5dfa7e0ff`; the
+  rounded `424028677343797500` would be `1b05e273d5dfa7e0fc`.
+- Look for that sequence in the transaction's bytes, in hex. When it is
+  absent, the host rounded the value: stop, discard the transaction, and say
+  it cannot be prepared exactly through this host. Do not retry with the
+  value as a string, and do not let the user sign it.
+- When you cannot run the check (you cannot read the bytes, cannot convert
+  the value exactly, or the value is outside that range), never say it
+  passed. Tell the user plainly that the host may have rounded the
+  accumulator, that Indigo's validator then rejects the transaction when it
+  is submitted, and that nothing is lost if it is.
 
 Tell the user to check in their wallet, before signing, that it is on the
 deployment's network, that the tokens and ADA leaving the wallet are what
@@ -513,8 +543,11 @@ their wallet.
 - Do not prepare `adjust_cdp_mint` or `withdraw_cdp` when `interest_fee` is
   `0`, `close_cdp` on a CDP with no debt, or an `adjust_cdp_burn` that repays
   the whole debt.
-- Do not offer a transaction whose decoded accumulator differs from the one
-  you passed.
+- Do not offer a transaction whose bytes lack the exact accumulator you
+  passed, and do not say the accumulator was checked when you could not
+  check it.
+- Do not prepare a CDP change with settlement values obtained before the
+  user agreed the amount or before any other pause.
 - Do not take datum values from another UTxO, a cache or an earlier read;
   take them from the UTxO you pass.
 - Do not compute with floating point, and do not round a reward up.

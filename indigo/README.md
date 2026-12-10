@@ -135,7 +135,7 @@ The feed validator is per iAsset/collateral pair, not per iAsset: the collateral
 | `reward_lovelace: Int` | Pending ADA reward (adjust / withdraw / unstake), paid from the Manager to the user: floor of (Manager snapshot − position snapshot) × the position's staked INDY / 10^12. |
 | `position_locked: List<Tuple<Int, LockedEntry>>` | The position's vote-lock list (adjust / withdraw). It must be empty, passed as `{"list": []}`. Positions with vote-locks are unsupported. |
 
-INDY and staking-position token identifiers come from the network profile, not caller params.
+The staking-position token and the INDY policy come from the network profile. `create_staking` also takes the INDY token name from it; `adjust_staking` and `withdraw_staking` take that name as the caller parameter `indy_asset_name` (`494e4459` on mainnet, see Deployment).
 
 ## Deployment
 
